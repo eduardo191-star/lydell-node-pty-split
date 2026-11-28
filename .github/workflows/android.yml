@@ -195,7 +195,19 @@ jobs:
         run: |
           set -euo pipefail
           tag="android-$(date -u +%Y%m%d)-${GITHUB_SHA::7}"
+          gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$tag" artifacts/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "$tag — Bionic @lydell/node-pty" \
             --notes "@lydell/node-pty-android-arm64 built with NDK $ANDROID_NDK_VERSION, API $ANDROID_API_LEVEL."
+
+      - name: Publish to npm (@eduardo191labs)
+        if: ${{ inputs.publish_release }}
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+        run: |
+          set -euo pipefail
+          echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > "$HOME/.npmrc"
+          bash termux/android/publish-npm.sh
