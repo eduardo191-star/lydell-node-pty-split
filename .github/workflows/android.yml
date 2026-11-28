@@ -159,7 +159,9 @@ jobs:
           mkdir -p "node_modules/node-pty/prebuilds/android-arm64"
           cp "$RUNNER_TEMP/build-android/pty.node" "node_modules/node-pty/prebuilds/android-arm64/pty.node"
           node build.js
-          test -f "packages/android-arm64/pty.node"
+          # build.js keeps node-pty's own layout, so the addon stays inside
+          # prebuilds/<platform>-<arch>/ and lib/ ships beside it.
+          test -f "packages/android-arm64/prebuilds/android-arm64/pty.node"
           test -f "packages/android-arm64/lib/index.js"
           node -e "const p=require('./packages/android-arm64/package.json'); if (p.os[0] !== 'android') throw new Error('wrong os'); if (p.cpu[0] !== 'arm64') throw new Error('wrong cpu');"
           # The top package must list the android variant, otherwise Termux
@@ -171,7 +173,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          cp "packages/android-arm64/pty.node" artifacts/pty-android-arm64.node
+          cp "packages/android-arm64/prebuilds/android-arm64/pty.node" artifacts/pty-android-arm64.node
           (cd packages/android-arm64 && npm pack --pack-destination "$GITHUB_WORKSPACE/artifacts" >/dev/null)
           (cd packages/top && npm pack --pack-destination "$GITHUB_WORKSPACE/artifacts" >/dev/null)
           (cd artifacts && sha256sum * > SHA256SUMS)
