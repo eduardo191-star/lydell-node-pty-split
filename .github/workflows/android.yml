@@ -1,0 +1,199 @@
+name: android
+
+# Builds @lydell/node-pty for Bionic (Android/Termux).
+#
+# @lydell/node-pty is a repackaging layer: it copies node-pty's prebuilds into
+# per-platform npm packages. There is no Android prebuild upstream, so this
+# workflow cross-compiles node-pty's Unix addon with the NDK (from the sibling
+# bionic fork), drops it into prebuilds/android-arm64/, and runs build.js to
+# emit @lydell/node-pty-android-arm64 plus the top package.
+#
+# Termux reports process.platform === "android", and build.js now names that
+# variant "Android", so index.js resolves @lydell/node-pty-android-arm64 with
+# no runtime change.
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_level:
+        description: "Minimum Android API level (platform + NDK target). 24 matches Termux."
+        default: "24"
+      ndk_version:
+        description: "NDK package installed by sdkmanager"
+        default: "27.2.12479018"
+      publish_release:
+        description: "Attach artifacts to a GitHub release"
+        type: boolean
+        default: false
+  push:
+    branches: [split-package]
+    paths:
+      - "build.js"
+      - "termux/**"
+      - ".github/workflows/android.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_API_LEVEL: ${{ inputs.api_level || '24' }}
+  ANDROID_NDK_VERSION: ${{ inputs.ndk_version || '27.2.12479018' }}
+  ANDROID_CMAKE_VERSION: "3.22.1"
+  ANDROID_ABI: "arm64-v8a"
+  ANDROID_SDK_ROOT: ${{ github.workspace }}/.android-sdk
+  # The node-pty sources with the Bionic port (CMakeLists.txt + pty.cc fix).
+  NODE_PTY_SRC_REPO: https://github.com/eduardo191-star/lydell-node-pty-split
+  NODE_PTY_SRC_REF: bionic
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+
+      - name: Rework the top package for Android
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install SDK, NDK and CMake via sdkmanager
+        shell: bash
+        run: bash termux/android/install-sdk.sh
+
+      - name: Resolve NDK paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk="$ANDROID_SDK_ROOT/ndk/$ANDROID_NDK_VERSION"
+          test -f "$ndk/build/cmake/android.toolchain.cmake"
+          cmake_bin="$ANDROID_SDK_ROOT/cmake/$ANDROID_CMAKE_VERSION/bin/cmake"
+          test -x "$cmake_bin"
+          {
+            echo "ANDROID_NDK_ROOT=$ndk"
+            echo "ANDROID_CMAKE_BIN=$cmake_bin"
+          } >> "$GITHUB_ENV"
+          "$cmake_bin" --version | head -1
+
+      - name: Install N-API headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/napi"
+          npm install --no-audit --no-fund --prefix "$prefix" node-addon-api@7 node-api-headers@1 >/dev/null
+          {
+            echo "NODE_ADDON_INCLUDE_DIR=$prefix/node_modules/node-addon-api"
+            echo "NODE_API_INCLUDE_DIR=$prefix/node_modules/node-api-headers/include"
+          } >> "$GITHUB_ENV"
+
+      - name: Fetch node-pty sources with the Bionic port
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$NODE_PTY_SRC_REF" "$NODE_PTY_SRC_REPO" "$RUNNER_TEMP/node-pty-src"
+          test -f "$RUNNER_TEMP/node-pty-src/CMakeLists.txt"
+          test -f "$RUNNER_TEMP/node-pty-src/src/unix/pty.cc"
+          echo "NODE_PTY_SRC=$RUNNER_TEMP/node-pty-src" >> "$GITHUB_ENV"
+          # The Bionic port must be present, otherwise the build silently uses
+          # glibc assumptions such as close_range(2) on old bionic.
+          grep -q "__ANDROID__" "$RUNNER_TEMP/node-pty-src/src/unix/pty.cc"
+
+      - name: Build pty.node (Bionic arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$ANDROID_CMAKE_BIN" -S "$NODE_PTY_SRC" -B "$RUNNER_TEMP/build-android" \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ANDROID_ABI" \
+            -DANDROID_PLATFORM="android-$ANDROID_API_LEVEL" \
+            -DANDROID_STL=c++_static \
+            -DANDROID_ALLOW_UNDEFINED_SYMBOLS=ON \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DNODE_ADDON_INCLUDE_DIR="$NODE_ADDON_INCLUDE_DIR" \
+            -DNODE_API_INCLUDE_DIR="$NODE_API_INCLUDE_DIR"
+          "$ANDROID_CMAKE_BIN" --build "$RUNNER_TEMP/build-android" --parallel "$(nproc)"
+
+      - name: Verify the addon
+        shell: bash
+        run: |
+          set -euo pipefail
+          addon="$RUNNER_TEMP/build-android/pty.node"
+          test -f "$addon"
+          readelf="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$readelf" -h "$addon" | grep -q "AArch64" || { echo "::error::not an aarch64 image"; exit 1; }
+          needed=$("$readelf" -d "$addon" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort -u)
+          echo "NEEDED: $needed"
+          allowed="libc.so libm.so libdl.so liblog.so"
+          for lib in $needed; do
+            case " $allowed " in
+              *" $lib "*) ;;
+              *) echo "::error::unexpected dependency $lib"; exit 1 ;;
+            esac
+          done
+          syms=$("$readelf" --dyn-syms --wide "$addon")
+          count=$(grep -cE '\bUND\b.*\bnapi_[a-z_]+\b' <<< "$syms" || true)
+          echo "napi imports: $count"
+          [ "$count" -ge 1 ] || { echo "::error::no napi imports"; exit 1; }
+          grep -qE '\bUND\b.*\bforkpty\b' <<< "$syms" || { echo "::error::forkpty not imported"; exit 1; }
+
+      - name: Assemble the packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund --ignore-scripts
+          # node-pty ships its own prebuilds; the Bionic one is added next to
+          # them so build.js discovers android-arm64 in its VARIANTS scan.
+          mkdir -p "node_modules/node-pty/prebuilds/android-arm64"
+          cp "$RUNNER_TEMP/build-android/pty.node" "node_modules/node-pty/prebuilds/android-arm64/pty.node"
+          node build.js
+          test -f "packages/android-arm64/pty.node"
+          test -f "packages/android-arm64/lib/index.js"
+          node -e "const p=require('./packages/android-arm64/package.json'); if (p.os[0] !== 'android') throw new Error('wrong os'); if (p.cpu[0] !== 'arm64') throw new Error('wrong cpu');"
+          # The top package must list the android variant, otherwise Termux
+          # installs it and finds no binary.
+          node -e "const p=require('./packages/top/package.json'); if (!p.optionalDependencies['@lydell/node-pty-android-arm64']) throw new Error('android variant missing from optionalDependencies');"
+
+      - name: Pack artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          cp "packages/android-arm64/pty.node" artifacts/pty-android-arm64.node
+          (cd packages/android-arm64 && npm pack --pack-destination "$GITHUB_WORKSPACE/artifacts" >/dev/null)
+          (cd packages/top && npm pack --pack-destination "$GITHUB_WORKSPACE/artifacts" >/dev/null)
+          (cd artifacts && sha256sum * > SHA256SUMS)
+          ls -l artifacts
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lydell-node-pty-android-arm64-${{ github.sha }}
+          path: artifacts/**
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        if: ${{ inputs.publish_release }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="android-$(date -u +%Y%m%d)-${GITHUB_SHA::7}"
+          gh release create "$tag" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$tag — Bionic @lydell/node-pty" \
+            --notes "@lydell/node-pty-android-arm64 built with NDK $ANDROID_NDK_VERSION, API $ANDROID_API_LEVEL."

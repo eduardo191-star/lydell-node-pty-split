@@ -123,6 +123,9 @@ function osName(platform) {
       return "macOS";
     case "linux":
       return "Linux";
+    case "android":
+      // Termux reports process.platform === "android"; Bionic is the only libc.
+      return "Android";
     case "win32":
       return "Windows";
     default:
