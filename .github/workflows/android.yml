@@ -61,7 +61,9 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # package.json's devEngines.runtime requires Node >= 24 and fails
+          # npm install with EBADDEVENGINES on anything older.
+          node-version: 24
 
       - name: Install SDK, NDK and CMake via sdkmanager
         shell: bash
