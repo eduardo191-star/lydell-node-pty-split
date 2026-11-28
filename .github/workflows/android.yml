@@ -1,0 +1,189 @@
+name: android
+
+# Builds the Bionic (Android/Termux) node-pty addon.
+#
+# Pipeline:
+#   1. cmdline-tools zip -> sdkmanager
+#   2. sdkmanager installs platform-tools, platforms;android-N, ndk, cmake
+#   3. the NDK's clang cross-compiles pty.node via the NDK CMake toolchain
+#      (arm64-v8a, API N, c++_static) against bionic's <pty.h>
+#   4. the addon is laid out under prebuilds/android-arm64/ and packed with the
+#      JavaScript build, then uploaded
+#
+# Runs on an x86_64 runner because the NDK's bundled clang is an x86_64 host
+# binary; the output is aarch64 Bionic.
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_level:
+        description: "Minimum Android API level (platform + NDK target). 24 matches Termux."
+        default: "24"
+      ndk_version:
+        description: "NDK package installed by sdkmanager"
+        default: "27.2.12479018"
+      publish_release:
+        description: "Attach artifacts to a GitHub release"
+        type: boolean
+        default: false
+  push:
+    branches: [bionic]
+    paths:
+      - "CMakeLists.txt"
+      - "binding.gyp"
+      - "src/**"
+      - "termux/**"
+      - ".github/workflows/android.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_API_LEVEL: ${{ inputs.api_level || '24' }}
+  ANDROID_NDK_VERSION: ${{ inputs.ndk_version || '27.2.12479018' }}
+  ANDROID_CMAKE_VERSION: "3.22.1"
+  ANDROID_ABI: "arm64-v8a"
+  ANDROID_SDK_ROOT: ${{ github.workspace }}/.android-sdk
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install SDK, NDK and CMake via sdkmanager
+        shell: bash
+        run: bash termux/android/install-sdk.sh
+
+      - name: Resolve NDK paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk="$ANDROID_SDK_ROOT/ndk/$ANDROID_NDK_VERSION"
+          test -f "$ndk/build/cmake/android.toolchain.cmake"
+          cmake_bin="$ANDROID_SDK_ROOT/cmake/$ANDROID_CMAKE_VERSION/bin/cmake"
+          test -x "$cmake_bin"
+          {
+            echo "ANDROID_NDK_ROOT=$ndk"
+            echo "ANDROID_CMAKE_BIN=$cmake_bin"
+          } >> "$GITHUB_ENV"
+          "$cmake_bin" --version | head -1
+          "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version | head -1
+
+      - name: Install N-API headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/napi"
+          npm install --no-audit --no-fund --prefix "$prefix" node-addon-api@7 node-api-headers@1 >/dev/null
+          {
+            echo "NODE_ADDON_INCLUDE_DIR=$prefix/node_modules/node-addon-api"
+            echo "NODE_API_INCLUDE_DIR=$prefix/node_modules/node-api-headers/include"
+          } >> "$GITHUB_ENV"
+          ls "$prefix/node_modules/node-api-headers/include" | head -5
+
+      - name: Build pty.node (Bionic arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$ANDROID_CMAKE_BIN" -S . -B build-android \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ANDROID_ABI" \
+            -DANDROID_PLATFORM="android-$ANDROID_API_LEVEL" \
+            -DANDROID_STL=c++_static \
+            -DANDROID_ALLOW_UNDEFINED_SYMBOLS=ON \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DNODE_ADDON_INCLUDE_DIR="$NODE_ADDON_INCLUDE_DIR" \
+            -DNODE_API_INCLUDE_DIR="$NODE_API_INCLUDE_DIR"
+          "$ANDROID_CMAKE_BIN" --build build-android --parallel "$(nproc)"
+
+      - name: Verify the addon
+        shell: bash
+        run: |
+          set -euo pipefail
+          addon=build-android/pty.node
+          test -f "$addon"
+          readelf="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$readelf" -h "$addon" | grep -E "Class|Machine"
+          "$readelf" -h "$addon" | grep -q "AArch64" || { echo "::error::not an aarch64 image"; exit 1; }
+          # Bionic system libraries only: anything else would be a dependency
+          # Termux cannot provide. openpty/forkpty come from libc, not libutil.
+          needed=$("$readelf" -d "$addon" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort -u)
+          echo "NEEDED: $needed"
+          allowed="libc.so libm.so libdl.so liblog.so"
+          for lib in $needed; do
+            case " $allowed " in
+              *" $lib "*) ;;
+              *) echo "::error::unexpected dependency $lib"; exit 1 ;;
+            esac
+          done
+          if echo "$needed" | grep -qx "libutil.so"; then
+            echo "::error::links libutil, which bionic does not have"
+            exit 1
+          fi
+          # napi_* and the bionic pty symbols must be imports, resolved by the
+          # host runtime and libc respectively.
+          syms=$("$readelf" --dyn-syms --wide "$addon")
+          count=$(grep -cE '\bUND\b.*\bnapi_[a-z_]+\b' <<< "$syms" || true)
+          echo "napi imports: $count"
+          if [ "$count" -lt 1 ]; then
+            echo "::error::no napi imports"
+            printf '%s\n' "$syms" | head -20
+            exit 1
+          fi
+          grep -qE '\bUND\b.*\bforkpty\b' <<< "$syms" || { echo "::error::forkpty not imported"; exit 1; }
+          grep -qE '\bUND\b.*\bopenpty\b' <<< "$syms" || { echo "::error::openpty not imported"; exit 1; }
+
+      - name: Build the JavaScript
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund --ignore-scripts
+          npm run build
+          mkdir -p "prebuilds/android-arm64"
+          cp build-android/pty.node "prebuilds/android-arm64/pty.node"
+
+      - name: Pack artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          # The compiled addon alone, so the Termux wrapper can drop it into an
+          # existing node-pty tree without reinstalling the package.
+          cp "prebuilds/android-arm64/pty.node" artifacts/pty-android-arm64.node
+          npm pack --pack-destination artifacts
+          (cd artifacts && sha256sum * > SHA256SUMS)
+          ls -l artifacts
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-pty-android-arm64-${{ github.sha }}
+          path: artifacts/**
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        if: ${{ inputs.publish_release }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="android-$(date -u +%Y%m%d)-${GITHUB_SHA::7}"
+          gh release create "$tag" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$tag — Bionic node-pty" \
+            --notes "node-pty android-arm64 built with NDK $ANDROID_NDK_VERSION, API $ANDROID_API_LEVEL. openpty/forkpty come from bionic libc."
